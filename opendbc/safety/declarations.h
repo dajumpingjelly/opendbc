@@ -436,6 +436,10 @@ typedef struct {
   bool mazda_angle_tx_ctr_seen;
   uint32_t mazda_angle_release_ts;    // openpilot's last 0x243 while it was steering (release window, F5)
   bool mazda_angle_release_open;      // no camera 0x243 forwarded since then
+  // TPMS 0x22 reads: at most MAZDA_TPMS_BURST accepted frames per MAZDA_TPMS_WINDOW_US
+  uint32_t mazda_tpms_window_ts;
+  uint32_t mazda_tpms_last_ts;
+  uint8_t mazda_tpms_sent;
 } SafetyState;
 
 typedef struct {
@@ -512,6 +516,8 @@ typedef struct {
   bool mazda_tja_button;  // declared by the driver: the TJA button owns lateral and MRCC no longer drives the main edge
   bool mazda_eps_hw;
   bool mazda_angle;  // the angle EPS: 0x243 carries M1 angle frames only
+  bool mazda_tpms_obd;   // 0x22 tire-pressure reads on bus 1, disengaged only
+  bool mazda_tpms_main;  // same reads on bus 0 (steering bus); not set with mazda_tpms_obd
 } SafetySetup;
 
 typedef struct {

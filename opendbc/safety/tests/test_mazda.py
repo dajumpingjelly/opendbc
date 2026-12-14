@@ -9,7 +9,7 @@ from opendbc.car.structs import CarParams
 from opendbc.sunnypilot.car.mazda.values import MazdaSafetyFlagsSP
 from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.common as common
-from opendbc.safety.tests.common import CANPackerSafety, make_msg
+from opendbc.safety.tests.common import CANPackerSafety, make_msg, state_buffer
 
 RACE = MazdaSafetyFlags.RADAR_RACE | MazdaSafetyFlags.EPS_HW
 DEBOUNCE = CarControllerParams.MAIN_OFF_DEBOUNCE_SAMPLES
@@ -72,6 +72,11 @@ class TestMazdaSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTes
       self.safety.set_controls_allowed_lateral(controls_allowed_lateral)
       results.append(self._tx(msg))
     self.assertEqual([False, True, False], results)
+
+  def test_tpms_read_rejected_without_flag(self):
+    # 0x720 is whitelisted so the hook can see it; the flag is what allows a read.
+    self.assertFalse(self._tx(_tpms_read(0x05, 1)))
+    self.assertFalse(self._tx(_tpms_read(0x05, 0)))
 
   def _torque_driver_msg(self, torque):
     values = {"STEER_TORQUE_SENSOR": torque}
@@ -1561,6 +1566,85 @@ class TestMazdaMrccOffCleanup(MazdaTjaButtonBase):
     self.safety.safety_rx_hook(self._crz_ctrl(True))
     msg = self.packer.make_can_msg_safety("CRZ_BTNS", 0, {"TJA_BUTTON": 1})
     self.assertFalse(self.safety.safety_tx_hook(msg))
+
+
+def _tpms_read(did_lo, bus, pad=0x00):
+  return make_msg(bus, 0x720, 8, bytes([0x03, 0x22, 0x2A, did_lo, pad, pad, pad, pad]))
+
+
+class TestMazdaTpmsRead(unittest.TestCase):
+  def setUp(self):
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, MazdaSafetyFlags.TPMS_OBD)
+    self.safety.init_tests()
+    self.safety.set_timer(0)
+
+  def tearDown(self):
+    self.assertFalse(self.safety.safety_redundancy_fault)
+    self.assertEqual(state_buffer("safety_a")[:], state_buffer("safety_b")[:])
+
+  def _tx(self, msg):
+    return self.safety.safety_tx_hook(msg)
+
+  def test_obd_read_allowed_while_disengaged(self):
+    for did in (0x05, 0x06, 0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D):
+      self.setUp()
+      self.safety.set_controls_allowed(False)
+      self.safety.set_controls_allowed_lateral(False)
+      self.assertTrue(self._tx(_tpms_read(did, 1)), did)
+
+  def test_aa_padding_allowed(self):
+    self.assertTrue(self._tx(_tpms_read(0x05, 1, pad=0xAA)))
+
+  def test_main_bus_rejected_on_obd_flag(self):
+    self.assertFalse(self._tx(_tpms_read(0x05, 0)))
+
+  def test_rejected_while_engaged(self):
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self._tx(_tpms_read(0x05, 1)))
+
+  def test_rejected_while_lateral_allowed(self):
+    self.safety.set_controls_allowed_lateral(True)
+    self.assertFalse(self._tx(_tpms_read(0x05, 1)))
+
+  def test_rejected_payloads(self):
+    rejects = [
+      bytes([0x02, 0x10, 0x03, 0, 0, 0, 0, 0]),          # session control
+      bytes([0x02, 0x3E, 0x80, 0, 0, 0, 0, 0]),          # tester present
+      bytes([0x03, 0x22, 0x2A, 0x04, 0, 0, 0, 0]),       # below the pressure block
+      bytes([0x03, 0x22, 0x2A, 0x09, 0, 0, 0, 0]),       # gap between pressure and temperature
+      bytes([0x03, 0x22, 0x2A, 0x0E, 0, 0, 0, 0]),       # above the temperature block
+      bytes([0x03, 0x22, 0x2A, 0x05, 0, 0, 0, 1]),       # padding not uniform
+      bytes([0x10, 0x03, 0x22, 0x2A, 0x05, 0, 0, 0]),    # first frame
+      bytes(8),
+    ]
+    for dat in rejects:
+      self.assertFalse(self._tx(make_msg(1, 0x720, 8, dat)), dat.hex())
+
+  def test_rate_limit(self):
+    dids = (0x05, 0x06, 0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D)
+    for i, did in enumerate(dids):
+      self.safety.set_timer(i * 60_000)
+      self.assertTrue(self._tx(_tpms_read(did, 1)), did)
+    self.safety.set_timer(8 * 60_000)
+    self.assertFalse(self._tx(_tpms_read(0x05, 1)))
+    self.safety.set_timer(10_000_001)
+    self.assertTrue(self._tx(_tpms_read(0x05, 1)))
+
+  def test_main_flag_is_bus_0_only(self):
+    self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, MazdaSafetyFlags.TPMS_MAIN)
+    self.safety.init_tests()
+    self.safety.set_timer(0)
+    self.assertTrue(self._tx(_tpms_read(0x05, 0)))
+    self.safety.set_timer(60_000)
+    self.assertFalse(self._tx(_tpms_read(0x05, 1)))
+
+  def test_both_flags_allow_nothing(self):
+    both = MazdaSafetyFlags.TPMS_OBD | MazdaSafetyFlags.TPMS_MAIN
+    self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, both)
+    self.safety.init_tests()
+    self.assertFalse(self._tx(_tpms_read(0x05, 1)))
+    self.assertFalse(self._tx(_tpms_read(0x05, 0)))
 
 
 if __name__ == "__main__":
