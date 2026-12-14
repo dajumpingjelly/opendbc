@@ -60,6 +60,16 @@
 #define MAZDA_PARAM_RACE_PROBE 32U
 // The angle EPS (MazdaSafetyFlags.ANGLE): 0x243 carries M1 angle frames only.
 #define MAZDA_PARAM_ANGLE 64U
+// Tire-pressure reads (UDS 0x22 to the instrument cluster). Off unless the matching bit is set,
+// and the tx hook still rejects them while controls are allowed. OBD is panda bus 1; MAIN is the
+// steering/cruise bus and stays off unless the driver turned that on after discovery.
+#define MAZDA_PARAM_TPMS_OBD 128U
+#define MAZDA_PARAM_TPMS_MAIN 256U
+#define MAZDA_TPMS_REQ 0x720U
+#define MAZDA_TPMS_MIN_GAP_US 50000U
+#define MAZDA_TPMS_WINDOW_US 10000000U
+// Four pressure DIDs plus four temperature DIDs, one cycle. Still one short burst per 10 s.
+#define MAZDA_TPMS_BURST 8U
 
 // Radar teardown: keep SET/RES intent fresh until PEDALS reports engagement.
 #define MAZDA_ENGAGE_BTN_WINDOW 10U
@@ -515,6 +525,71 @@ static bool mazda_race_allowed(void) {
   return safety.controls_allowed;
 }
 
+// Single-frame ReadDataByIdentifier. Pressure DIDs 2A05-2A08 and temperature DIDs 2A0A-2A0D.
+// 2A09 is not either block. Nothing else: no session control, no tester present, no multi-frame
+// flow control. Padding is 0x00 or 0xAA, all four bytes.
+static bool mazda_tpms_payload_ok(const CANPacket_t *msg) {
+  if (GET_LEN(msg) != 8U) {
+    return false;
+  }
+  if ((msg->data[0] != 0x03U) || (msg->data[1] != 0x22U) || (msg->data[2] != 0x2AU)) {
+    return false;
+  }
+  const uint8_t did_lo = msg->data[3];
+  const bool pressure = (did_lo >= 0x05U) && (did_lo <= 0x08U);
+  const bool temperature = (did_lo >= 0x0AU) && (did_lo <= 0x0DU);
+  if (!pressure && !temperature) {
+    return false;
+  }
+  const uint8_t pad = msg->data[4];
+  if ((pad != 0x00U) && (pad != 0xAAU)) {
+    return false;
+  }
+  return (msg->data[5] == pad) && (msg->data[6] == pad) && (msg->data[7] == pad);
+}
+
+static bool mazda_tpms_rate_ok(uint32_t now) {
+  const uint8_t count = safety.mazda_tpms_sent;
+  if ((count == 0U) || ((now - safety.mazda_tpms_window_ts) > MAZDA_TPMS_WINDOW_US)) {
+    return true;
+  }
+  if (count >= MAZDA_TPMS_BURST) {
+    return false;
+  }
+  return (now - safety.mazda_tpms_last_ts) >= MAZDA_TPMS_MIN_GAP_US;
+}
+
+static void mazda_tpms_rate_commit(uint32_t now) {
+  if ((safety.mazda_tpms_sent == 0U) || ((now - safety.mazda_tpms_window_ts) > MAZDA_TPMS_WINDOW_US)) {
+    safety.mazda_tpms_window_ts = now;
+    safety.mazda_tpms_sent = 0U;
+  }
+  safety.mazda_tpms_sent += 1U;
+  safety.mazda_tpms_last_ts = now;
+}
+
+// Bus 1 only with TPMS_OBD, bus 0 only with TPMS_MAIN, and never both bits. Rejected while either
+// control axis is allowed, so an engage drops the frame even if the poller already queued it.
+static bool mazda_tpms_tx_ok(const CANPacket_t *msg) {
+  const bool obd = safety_setup.mazda_tpms_obd && !safety_setup.mazda_tpms_main && ((unsigned int)msg->bus == 1U);
+  const bool main = safety_setup.mazda_tpms_main && !safety_setup.mazda_tpms_obd && ((unsigned int)msg->bus == 0U);
+  if (!obd && !main) {
+    return false;
+  }
+  if (safety.controls_allowed || safety.controls_allowed_lateral) {
+    return false;
+  }
+  if (!mazda_tpms_payload_ok(msg)) {
+    return false;
+  }
+  const uint32_t now = microsecond_timer_get();
+  if (!mazda_tpms_rate_ok(now)) {
+    return false;
+  }
+  mazda_tpms_rate_commit(now);
+  return true;
+}
+
 static bool mazda_tx_hook(const CANPacket_t *msg) {
   const TorqueSteeringLimits MAZDA_STEERING_LIMITS = {
     .max_torque = 800,
@@ -561,6 +636,9 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
   };
 
   bool tx = true;
+  if (msg->addr == MAZDA_TPMS_REQ) {
+    return mazda_tpms_tx_ok(msg);
+  }
   // openpilot's STANDBY may follow its last frame while steering until the camera's first 0x243 (F5)
   bool angle_release = false;
   // Check if msg is sent on the main BUS
@@ -982,7 +1060,9 @@ static bool mazda_fwd_hook(int bus_num, int addr) {
 #define MAZDA_COMMON_TX_MSGS \
   {MAZDA_LKAS, 0, 8, .check_relay = true, .disable_static_blocking = true}, \
   {MAZDA_CRZ_BTNS, 0, 8, .check_relay = false}, \
-  {MAZDA_LKAS_HUD, 0, 8, .check_relay = true, .disable_static_blocking = true},
+  {MAZDA_LKAS_HUD, 0, 8, .check_relay = true, .disable_static_blocking = true}, \
+  {MAZDA_TPMS_REQ, 0, 8, .check_relay = false}, \
+  {MAZDA_TPMS_REQ, 1, 8, .check_relay = false},
 
 static safety_config mazda_init(uint16_t param) {
   static const CanMsg MAZDA_TX_MSGS[] = {
@@ -1062,6 +1142,8 @@ static safety_config mazda_init(uint16_t param) {
   safety_setup.mazda_eps_hw = GET_FLAG(param, MAZDA_PARAM_EPS_HW);
   safety_setup.mazda_tja_button = GET_FLAG(safety_setup.current_safety_param_sp, MAZDA_PARAM_SP_TJA_BUTTON);
   safety_setup.mazda_angle = GET_FLAG(param, MAZDA_PARAM_ANGLE);
+  safety_setup.mazda_tpms_obd = GET_FLAG(param, MAZDA_PARAM_TPMS_OBD);
+  safety_setup.mazda_tpms_main = GET_FLAG(param, MAZDA_PARAM_TPMS_MAIN);
 
   safety_config ret = BUILD_SAFETY_CFG(mazda_rx_checks, MAZDA_TX_MSGS);
   if (safety_setup.mazda_longitudinal && safety_setup.mazda_angle) {

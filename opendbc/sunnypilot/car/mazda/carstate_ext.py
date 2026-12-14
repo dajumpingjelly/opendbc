@@ -27,6 +27,8 @@ class CarStateExt:
   def __init__(self, CP, CP_SP):
     self.CP = CP
     self.CP_SP = CP_SP
+    # Latest ENGINE_DATA PEDAL_GAS raw count. 0 until the first frame.
+    self.pedal_gas = 0
 
   def update_ext(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser]) -> None:
     # Two sources share one layout. CAM_TRAFFIC_SIGNS is the camera's sign recognition, fused
@@ -36,3 +38,6 @@ class CarStateExt:
     ret_sp.speedLimit = decode_speed_sign(can_parsers[Bus.cam].vl["CAM_TRAFFIC_SIGNS"])
     if ret_sp.speedLimit == 0.0:
       ret_sp.speedLimit = decode_speed_sign(can_parsers[Bus.pt].vl["NAV_SPEED_LIMIT"])
+    # 12-bit raw count, same signal carstate thresholds for gasPressed. The DBC
+    # calls it "%" with a max of 255; the value openpilot reads is 0-4095.
+    self.pedal_gas = int(can_parsers[Bus.pt].vl["ENGINE_DATA"]["PEDAL_GAS"])
